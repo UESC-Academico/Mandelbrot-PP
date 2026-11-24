@@ -2,9 +2,12 @@
 *.bin
 *.ppm
 *.txt
+!/CUDA/requirements.txt
 *.csv
 *.png
 *.tex
 mandelbrot_sequencial
 mandelbrot_openmp
 mandelbrot_mpi
+/Results/CUDA/
+/Scripts/__pycache__/
