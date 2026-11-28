@@ -1,3 +1,4 @@
+// Guarda de inclusão para evitar redefinições deste cabeçalho.
 #ifndef CUDA_IO_H
 #define CUDA_IO_H
 

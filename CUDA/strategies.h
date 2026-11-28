@@ -1,6 +1,8 @@
+// Guarda de inclusão para evitar redefinições deste cabeçalho.
 #ifndef CUDA_STRATEGIES_H
 #define CUDA_STRATEGIES_H
 
+// Evita que cabeçalhos do Windows definam macros min/max em conflito com std::min/std::max.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
