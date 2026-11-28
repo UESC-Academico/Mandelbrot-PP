@@ -34,6 +34,7 @@ enum Estrategia {
 // Memória constante na GPU para a estratégia 2d_const (cache dedicada read-only).
 __constant__ MandelbrotParams c_params;
 
+// Verifica o código de retorno de chamadas CUDA e encerra o programa em caso de erro.
 static void conferir(cudaError_t erro, const char *operacao)
 {
     if (erro != cudaSuccess) {
@@ -44,12 +45,14 @@ static void conferir(cudaError_t erro, const char *operacao)
 
 #define CUDA(operacao) conferir((operacao), #operacao)
 
+// Exibe uma mensagem de erro em stderr e encerra o processo com falha.
 static void falhar(const char *mensagem)
 {
     std::fprintf(stderr, "%s\n", mensagem);
     std::exit(EXIT_FAILURE);
 }
 
+// Converte uma string para inteiro validando formato e limites [minimo, maximo].
 static int inteiro(const char *texto, int minimo, int maximo)
 {
     char *fim = nullptr;
@@ -60,6 +63,7 @@ static int inteiro(const char *texto, int minimo, int maximo)
     return static_cast<int>(valor);
 }
 
+// Converte o nome textual da estratégia CLI para o valor correspondente do enum Estrategia.
 static Estrategia ler_estrategia(const char *nome)
 {
     if (std::strcmp(nome, "2d") == 0) return ESTRAT_2D;
@@ -71,22 +75,25 @@ static Estrategia ler_estrategia(const char *nome)
     return ESTRAT_2D;
 }
 
+// Indica se a estratégia utiliza organização linear 1D de blocos e grade.
 static bool estrategia_1d(Estrategia e)
 {
     return e == ESTRAT_1D || e == ESTRAT_WARP_DYN;
 }
 
+// Indica se a estratégia usa blocos persistentes com distribuição dinâmica via contador atômico.
 static bool estrategia_dinamica(Estrategia e)
 {
     return e == ESTRAT_DYNAMIC || e == ESTRAT_WARP_DYN;
 }
 
+// Retorna o tempo decorrido em milissegundos desde o instante `inicio` (relógio monotônico da CPU).
 static double tempo_ms(Relogio::time_point inicio)
 {
     return std::chrono::duration<double, std::milli>(Relogio::now() - inicio).count();
 }
 
-// Mesma ordem de operações do serial. As flags de compilação desativam FMA.
+// Calcula o número de iterações (escape-time) do pixel (x, y) na mesma ordem do serial (sem FMA).
 __device__ __forceinline__ static int escape_time(int x, int y, const MandelbrotParams &p)
 {
     const double c_real = p.re_min + ((p.re_max - p.re_min) * x) / (p.width - 1.0);
@@ -103,7 +110,7 @@ __device__ __forceinline__ static int escape_time(int x, int y, const Mandelbrot
     return n;
 }
 
-// Incremento atômico agregado por warp para reduzir contenção na fila de pixels.
+// Incremento atômico agregado por warp: uma única thread líder atualiza `contador` e distribui via __shfl_sync.
 __device__ __forceinline__ static unsigned int warp_atomic_inc(unsigned int *contador)
 {
     const unsigned int mask = __activemask();
@@ -117,7 +124,7 @@ __device__ __forceinline__ static unsigned int warp_atomic_inc(unsigned int *con
     return base + static_cast<unsigned int>(pos);
 }
 
-// Helpers __device__ reutilizados pelos kernels de produção e diagnóstico.
+// Mapeamento estático 2D: calcula um pixel (x, y) por thread usando parâmetros passados por valor.
 __device__ static void trabalho_2d(const MandelbrotParams &p, int *matriz)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -126,6 +133,7 @@ __device__ static void trabalho_2d(const MandelbrotParams &p, int *matriz)
         matriz[static_cast<size_t>(y) * p.width + x] = escape_time(x, y, p);
 }
 
+// Mapeamento estático 1D: converte o índice linear da thread para (x, y) e calcula o pixel correspondente.
 __device__ static void trabalho_1d(const MandelbrotParams &p, int *matriz)
 {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -137,6 +145,7 @@ __device__ static void trabalho_1d(const MandelbrotParams &p, int *matriz)
     }
 }
 
+// Mapeamento estático 2D lendo os parâmetros diretamente da memória constante (`c_params`).
 __device__ static void trabalho_2d_const(int *matriz)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -229,21 +238,29 @@ __device__ __forceinline__ static void trabalho_warp_dyn(const MandelbrotParams 
     }
 }
 
-// Kernels de produção (sem instrumentação interna).
+// Kernel de produção da estratégia 2D estática.
 __global__ void gerar(MandelbrotParams p, int *matriz) { trabalho_2d(p, matriz); }
+
+// Kernel de produção da estratégia 1D linear estática.
 __global__ void gerar_1d(MandelbrotParams p, int *matriz) { trabalho_1d(p, matriz); }
+
+// Kernel de produção da estratégia 2D com parâmetros em memória constante.
 __global__ void gerar_const(int *matriz) { trabalho_2d_const(matriz); }
+
+// Kernel de produção da estratégia dinâmica por ladrilhos (blocos persistentes + __shared__).
 __global__ void gerar_dynamic(MandelbrotParams p, int *matriz, unsigned int *proximo_tile,
                               int tiles_x, unsigned int total_tiles)
 {
     trabalho_dynamic(p, matriz, proximo_tile, tiles_x, total_tiles);
 }
+
+// Kernel de produção da estratégia dinâmica por pixel com refil intra-warp (sem instrumentação).
 __global__ void gerar_warp_dyn(MandelbrotParams p, int *matriz, unsigned int *proximo_pixel)
 {
     trabalho_warp_dyn<false>(p, matriz, proximo_pixel, nullptr);
 }
 
-// Kernels diagnósticos separados: medem ciclos por bloco via clock64().
+// Kernel diagnóstico da estratégia 2D: registra os ciclos de clock64() gastos por cada bloco.
 __global__ void medir_blocos(MandelbrotParams p, int *matriz, unsigned long long *ciclos)
 {
     const bool primeira = threadIdx.x == 0 && threadIdx.y == 0;
@@ -255,6 +272,7 @@ __global__ void medir_blocos(MandelbrotParams p, int *matriz, unsigned long long
         ciclos[static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x] = clock64() - inicio;
 }
 
+// Kernel diagnóstico da estratégia 1D: registra os ciclos de clock64() gastos por cada bloco.
 __global__ void medir_blocos_1d(MandelbrotParams p, int *matriz, unsigned long long *ciclos)
 {
     const bool primeira = threadIdx.x == 0;
@@ -266,6 +284,7 @@ __global__ void medir_blocos_1d(MandelbrotParams p, int *matriz, unsigned long l
         ciclos[blockIdx.x] = clock64() - inicio;
 }
 
+// Kernel diagnóstico da estratégia 2d_const: registra os ciclos de clock64() gastos por cada bloco.
 __global__ void medir_blocos_const(int *matriz, unsigned long long *ciclos)
 {
     const bool primeira = threadIdx.x == 0 && threadIdx.y == 0;
@@ -277,6 +296,7 @@ __global__ void medir_blocos_const(int *matriz, unsigned long long *ciclos)
         ciclos[static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x] = clock64() - inicio;
 }
 
+// Kernel diagnóstico da estratégia dynamic: registra os ciclos de clock64() de cada bloco persistente.
 __global__ void medir_blocos_dynamic(MandelbrotParams p, int *matriz, unsigned int *proximo_tile,
                                      int tiles_x, unsigned int total_tiles,
                                      unsigned long long *ciclos)
@@ -290,6 +310,7 @@ __global__ void medir_blocos_dynamic(MandelbrotParams p, int *matriz, unsigned i
         ciclos[blockIdx.x] = clock64() - inicio;
 }
 
+// Kernel diagnóstico da estratégia warp_dyn: mede ciclos por bloco via clock64() e eficiência SIMT real na GPU.
 __global__ void medir_blocos_warp_dyn(MandelbrotParams p, int *matriz, unsigned int *proximo_pixel,
                                       unsigned long long *ciclos,
                                       unsigned long long *contadores_warp)
@@ -310,6 +331,7 @@ struct InfoKernel {
     int diag_residentes = 0;
 };
 
+// Consulta atributos de compilação e ocupação máxima por SM para um par (produção, diagnóstico).
 template <typename ProdFn, typename DiagFn>
 static InfoKernel consultar_par(ProdFn prod, DiagFn diag, int threads_por_bloco)
 {
@@ -325,6 +347,7 @@ static InfoKernel consultar_par(ProdFn prod, DiagFn diag, int threads_por_bloco)
     return info;
 }
 
+// Seleciona o par de kernels correspondente à estratégia e retorna seus atributos e ocupação.
 static InfoKernel consultar_info_estrategia(Estrategia estrategia, int threads_por_bloco)
 {
     switch (estrategia) {
@@ -337,6 +360,7 @@ static InfoKernel consultar_info_estrategia(Estrategia estrategia, int threads_p
     }
 }
 
+// Despacha o lançamento do kernel de produção adequado à estratégia escolhida.
 static void lancar_producao(Estrategia estrategia, const MandelbrotParams &p,
                             dim3 grade, dim3 bloco, unsigned int blocos_lancados,
                             int *matriz_gpu, unsigned int *contador_gpu)
@@ -362,6 +386,7 @@ static void lancar_producao(Estrategia estrategia, const MandelbrotParams &p,
     }
 }
 
+// Grava a matriz bruta de contagens de iterações (int32) em arquivo binário.
 static void gravar_binario(const char *caminho, const std::vector<int> &matriz)
 {
     FILE *arquivo = std::fopen(caminho, "wb");
@@ -372,6 +397,7 @@ static void gravar_binario(const char *caminho, const std::vector<int> &matriz)
         falhar("Erro ao gravar a matriz binaria.");
 }
 
+// Exporta a matriz de iterações como imagem colorida no formato PPM binário (P6).
 static void gravar_ppm(const char *caminho, const std::vector<int> &matriz,
                        const MandelbrotParams &p)
 {
@@ -394,6 +420,7 @@ static void gravar_ppm(const char *caminho, const std::vector<int> &matriz,
         falhar("Erro ao finalizar a imagem PPM.");
 }
 
+// Compara integralmente a matriz GPU com a referência serial e classifica conforme a Seção 5.5.
 static EstadoValidacao validar(const char *referencia, const std::vector<int> &matriz, int limite)
 {
     FILE *arquivo = std::fopen(referencia, "rb");
@@ -493,6 +520,7 @@ static std::pair<double, double> estimar_metricas_blocos(const std::vector<int> 
     return {atividade, fbc_iter};
 }
 
+// Executa a referência sequencial na CPU (1 aquecimento + N repetições) e salva a matriz binária.
 static void executar_serial(const MandelbrotParams &p, int repeticoes, const char *arquivo)
 {
     std::vector<int> matriz(static_cast<size_t>(p.width) * p.height);
@@ -507,6 +535,7 @@ static void executar_serial(const MandelbrotParams &p, int repeticoes, const cha
     gravar_binario(arquivo, matriz);
 }
 
+// Executa o passe diagnóstico separado para medir ciclos por bloco (clock64), eficiência SIMT e FBC de iterações.
 static void diagnosticar_carga(Estrategia estrategia, const MandelbrotParams &p,
                                dim3 grade, dim3 bloco, unsigned int blocos_lancados,
                                int diag_residentes, int num_sms, int *matriz_gpu,
@@ -576,6 +605,7 @@ static void diagnosticar_carga(Estrategia estrategia, const MandelbrotParams &p,
                 *extremos.first, media, *extremos.second, atividade, fbc_iter);
 }
 
+// Orquestra alocação, warm-up + repetições cronometradas com cudaEvent, validação, I/O e diagnóstico na GPU.
 static int executar_cuda(const MandelbrotParams &p, int bx, int by, int repeticoes,
                          Estrategia estrategia, int blocos_grid_req,
                          const char *referencia, const char *binario, const char *ppm)
@@ -690,6 +720,7 @@ static int executar_cuda(const MandelbrotParams &p, int bx, int by, int repetico
     return estado == REPROVADA ? REPROVADA : EXIT_SUCCESS;
 }
 
+// Consulta e imprime propriedades da GPU, VRAM, compilador host e limites de bloco por estratégia.
 static void mostrar_gpu()
 {
     cudaDeviceProp gpu{};
@@ -720,6 +751,7 @@ static void mostrar_gpu()
 #endif
 }
 
+// Ponto de entrada CLI: interpreta os modos `info`, `serial` e `gpu` com opções de estratégia e grade.
 int main(int argc, char *argv[])
 {
     static_assert(sizeof(int) == 4, "A matriz exige inteiros de 32 bits.");
