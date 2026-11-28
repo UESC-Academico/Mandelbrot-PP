@@ -21,7 +21,22 @@ RAIZ = Path(__file__).resolve().parents[1]
 REPETICOES = 5
 NORMAL = "normal"
 ZOOM = "desbalanceamento"
-BLOCOS = [(8, 8), (16, 16), (32, 8), (32, 32)]
+
+CONFIGS_OFICIAIS = [
+    ("2d", 8, 8), ("2d", 16, 8), ("2d", 16, 16), ("2d", 32, 8),
+    ("2d", 8, 32), ("2d", 32, 16), ("2d", 32, 32),
+    ("2d_const", 8, 8), ("2d_const", 16, 16), ("2d_const", 32, 8), ("2d_const", 32, 32),
+    ("1d", 64, 1), ("1d", 128, 1), ("1d", 256, 1), ("1d", 512, 1), ("1d", 1024, 1),
+    ("dynamic", 8, 8), ("dynamic", 16, 16), ("dynamic", 32, 8), ("dynamic", 32, 32),
+    ("warp_dyn", 64, 1), ("warp_dyn", 128, 1), ("warp_dyn", 256, 1), ("warp_dyn", 512, 1), ("warp_dyn", 1024, 1),
+]
+CONFIGS_RAPIDAS = [
+    ("2d", 8, 8), ("2d", 16, 16), ("2d", 32, 8), ("2d", 32, 32),
+    ("2d_const", 16, 16),
+    ("1d", 256, 1),
+    ("dynamic", 8, 8), ("dynamic", 16, 16),
+    ("warp_dyn", 64, 1), ("warp_dyn", 256, 1),
+]
 VALIDACAO = {
     0: (APROVADA, ""),
     2: ("Reprovada", "Fora da tolerância da seção 5.5."),
@@ -33,30 +48,55 @@ VALIDACAO = {
 class Caso:
     id: str
     grupo: str
+    estrategia: str
     n: int
     modo: str
     bx: int
     by: int
+    blocos_grid: int = 0
     salvar_imagem: bool = False
 
 
-def planejar(rapido, selecao="todos"):
+def bloco_rotulo(bx, by):
+    return f"{bx}x{by}" if by > 1 else str(bx)
+
+
+def blocos_escalabilidade_forte(sms, rapido=False):
+    if rapido:
+        return sorted({1, min(2, sms), max(1, sms), max(2, 2 * sms)})
+    valores = []
+    p = 1
+    while p < sms:
+        valores.append(p)
+        p *= 2
+    valores.extend([sms, 2 * sms, 4 * sms])
+    return sorted(set(v for v in valores if v >= 1))
+
+
+def planejar(rapido, selecao="todos", sms=20):
     n = 259 if rapido else 4096
-    casos = [
-        Caso(f"{prefixo}-{bx}x{by}", grupo, n, modo, bx, by,
-             salvar_imagem=(bx, by) == (16, 16))
-        for opcao, prefixo, grupo, modo in [
-            ("padrao", "B", "Blocos", NORMAL), ("zoom", "Z", "Zoom", ZOOM)
-        ]
-        if selecao in ("todos", opcao)
-        for bx, by in BLOCOS
-    ]
+    configs = CONFIGS_RAPIDAS if rapido else CONFIGS_OFICIAIS
+    casos = []
+    for opcao, prefixo, grupo, modo in [
+        ("padrao", "B", "Blocos", NORMAL),
+        ("zoom", "Z", "Zoom", ZOOM),
+    ]:
+        if selecao in ("todos", opcao):
+            for strat, bx, by in configs:
+                rot = bloco_rotulo(bx, by)
+                casos.append(Caso(
+                    f"{prefixo}-{strat}-{rot}", grupo, strat, n, modo, bx, by,
+                    salvar_imagem=(strat == "2d" and (bx, by) == (16, 16)),
+                ))
+
+    if selecao in ("todos", "forte"):
+        for strat, bx, by in [("dynamic", 8, 8), ("warp_dyn", 256, 1)]:
+            for nb in blocos_escalabilidade_forte(sms, rapido=rapido):
+                casos.append(Caso(f"F-{strat}-{nb}", "Escalabilidade Forte", strat, n, NORMAL, bx, by, blocos_grid=nb))
+
     if selecao in ("todos", "resolucao"):
-        lados = [2 * n] if rapido else [2 * n, 4 * n]
-        # Na bateria completa, B-32x8 já fornece o ponto base de resolução.
-        if selecao == "resolucao":
-            lados.insert(0, n)
-        casos.extend(Caso(f"R-{lado}", "Resolução", lado, NORMAL, 32, 8) for lado in lados)
+        lados = [n, 2 * n] if rapido else [1024, 2048, 4096, 8192, 16384]
+        casos.extend(Caso(f"R-{lado}", "Resolução", "2d", lado, NORMAL, 8, 8) for lado in lados)
     return casos
 
 
@@ -105,6 +145,26 @@ def informacoes_host():
             "Python": platform.python_version(), "Threads lógicas do host": os.cpu_count() or "Indisponível"}
 
 
+def carregar_csv_opcional(caminho):
+    if not caminho.is_file():
+        return []
+    with caminho.open("r", newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def carregar_comparacao_cpu():
+    omp_dir = RAIZ / "Results" / "OpenMP" / "CSV"
+    mpi_dir = RAIZ / "Results" / "MPI" / "CSV"
+    return {
+        "openmp_padrao": carregar_csv_opcional(omp_dir / "resumo_schedule_chunk.csv"),
+        "openmp_zoom": carregar_csv_opcional(omp_dir / "resumo_desbalanceamento.csv"),
+        "openmp_forte": carregar_csv_opcional(omp_dir / "resumo_escalabilidade_forte.csv"),
+        "mpi_padrao": carregar_csv_opcional(mpi_dir / "resumo_estrategia_chunk.csv"),
+        "mpi_zoom": carregar_csv_opcional(mpi_dir / "resumo_desbalanceamento.csv"),
+        "mpi_forte": carregar_csv_opcional(mpi_dir / "resumo_escalabilidade_forte.csv"),
+    }
+
+
 def extrair(stdout, serial=False):
     resultado = {"medicoes": []}
     for linha in stdout.splitlines():
@@ -120,9 +180,15 @@ def extrair(stdout, serial=False):
             resultado["medicoes"].append([int(repeticao), *tempos])
         elif tipo in {"grade", "corretude"}:
             resultado[tipo] = list(map(int, campos))
+        elif tipo == "alocacao":
+            resultado[tipo] = float(campos[0])
         elif tipo == "carga":
-            minimo, maximo, atividade = campos
-            resultado[tipo] = [int(minimo), int(maximo), float(atividade)]
+            if len(campos) == 5:
+                c_min, c_avg, c_max, atividade, fbc_iter = campos
+                resultado[tipo] = [int(c_min), float(c_avg), int(c_max), float(atividade), float(fbc_iter)]
+            else:
+                minimo, maximo, atividade = campos
+                resultado[tipo] = [int(minimo), None, int(maximo), float(atividade), None]
         elif tipo == "disco":
             resultado[tipo] = float(campos[0])
     if [m[0] for m in resultado["medicoes"]] != list(range(1, REPETICOES + 1)):
@@ -137,19 +203,19 @@ def extrair(stdout, serial=False):
 
 
 def salvar_dados(pasta, dados):
-    # O JSON guarda também as observações, os parâmetros e as causas de casos pendentes.
     arquivo = pasta / "dados_cuda.json"
     temp = arquivo.with_suffix(".tmp")
     temp.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
     temp.replace(arquivo)
     with (pasta / "medicoes_cuda.csv").open("w", newline="", encoding="utf-8-sig") as saida:
         csv_saida = csv.writer(saida)
-        csv_saida.writerow(["id", "grupo", "modo", "largura_px", "repeticao", "total_ms",
-                            "kernel_ms", "h2d_ms", "d2h_ms", "validacao"])
+        csv_saida.writerow(["id", "grupo", "estrategia", "modo", "largura_px", "repeticao",
+                            "total_ms", "kernel_ms", "h2d_ms", "d2h_ms", "validacao"])
         for caso in [*dados["seriais"], *dados["casos"]]:
             for medicao in caso.get("medicoes", []):
                 tempos = medicao if len(medicao) == 5 else [*medicao, None, None, None]
-                csv_saida.writerow([caso["id"], caso["grupo"], caso["modo"], caso["n"], *tempos,
+                csv_saida.writerow([caso["id"], caso["grupo"], caso.get("estrategia", "serial"),
+                                    caso["modo"], caso["n"], *tempos,
                                     caso.get("status", "Referência serial")])
 
 
@@ -174,14 +240,20 @@ def executar(args, pasta, dados):
     comando(compilar)
     gpu = dict(linha.split("\t", 1) for linha in comando([exe, "info"]).splitlines() if "\t" in linha)
     for chave in ("SMs", "Warp", "VRAM total (bytes)", "VRAM livre (bytes)", "Max threads/bloco",
-                  "Max threads/bloco kernel", "Max threads/SM"):
-        gpu[chave] = int(gpu[chave])
+                  "Max threads/bloco kernel", "Max threads/SM",
+                  "Max threads/bloco (2d)", "Max threads/bloco (2d_const)",
+                  "Max threads/bloco (1d)", "Max threads/bloco (dynamic)",
+                  "Max threads/bloco (warp_dyn)"):
+        if chave in gpu:
+            gpu[chave] = int(gpu[chave])
     dados["ambiente"].update(gpu)
-    casos = planejar(args.rapido, args.caso)
+    if not args.rapido:
+        dados["comparacao_cpu"] = carregar_comparacao_cpu()
+
+    casos = planejar(args.rapido, args.caso, sms=gpu["SMs"])
     dados["casos"] = [dict(asdict(caso), status="Pendente", observacao="") for caso in casos]
     salvar_dados(pasta, dados)
 
-    # Processar um tamanho/região por vez limita o espaço de disco necessário para a referência.
     entradas = dict.fromkeys((caso.n, caso.modo) for caso in casos)
     for n, modo in entradas:
         indices = [i for i, caso in enumerate(casos) if (caso.n, caso.modo) == (n, modo)]
@@ -190,7 +262,6 @@ def executar(args, pasta, dados):
                 dados["casos"][i].update(status="Fora do limite", observacao="Excede o limite de resolução escolhido.")
             salvar_dados(pasta, dados)
             continue
-        # A matriz usa 4 bytes/pixel e o diagnóstico requer até 8 bytes/bloco.
         if n * n * 4 + 64 * 1024**2 > gpu["VRAM livre (bytes)"]:
             if n <= casos[0].n:
                 raise RuntimeError(f"VRAM livre insuficiente para o tamanho base {n}×{n}.")
@@ -210,12 +281,18 @@ def executar(args, pasta, dados):
             for i in indices:
                 caso, linha = casos[i], dados["casos"][i]
                 linha["serial_id"] = id_serial
-                if caso.bx * caso.by > gpu["Max threads/bloco kernel"]:
+                limite_bloco = gpu.get(f"Max threads/bloco ({caso.estrategia})", gpu["Max threads/bloco kernel"])
+                if caso.bx * caso.by > limite_bloco:
                     linha.update(status="Bloco indisponível", observacao="Excede o limite deste kernel na GPU.")
                     salvar_dados(pasta, dados)
                     continue
-                print(f"CUDA {caso.id} | {n}×{n} | aquecimento + {REPETICOES} medições", flush=True)
-                cmd = [exe, "gpu", str(n), modo, str(caso.bx), str(caso.by), str(REPETICOES), referencia]
+                print(f"CUDA {caso.id} | {caso.estrategia} | {n}×{n} | aquecimento + {REPETICOES} medições", flush=True)
+                cmd = [
+                    exe, "gpu", str(n), modo, str(caso.bx), str(caso.by), str(REPETICOES), referencia,
+                    "--estrategia", caso.estrategia,
+                ]
+                if caso.blocos_grid > 0:
+                    cmd += ["--blocos-grid", str(caso.blocos_grid)]
                 if caso.salvar_imagem:
                     cmd += [pasta / f"{caso.id}.bin", pasta / f"{caso.id}.ppm"]
                 linha.update(extrair(comando(cmd, codigos=(0, 2))))
@@ -233,9 +310,9 @@ def executar(args, pasta, dados):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rapido", action="store_true", help="teste de integração em 259×259")
-    parser.add_argument("--caso", choices=("todos", "padrao", "zoom", "resolucao"), default="todos",
+    parser.add_argument("--caso", choices=("todos", "padrao", "zoom", "forte", "resolucao"), default="todos",
                         help="executa a bateria completa ou somente o experimento indicado")
-    parser.add_argument("--arch", default="native", help="alvo do nvcc, por exemplo sm_75")
+    parser.add_argument("--arch", default="native", help="alvo do nvcc, por exemplo sm_75 ou sm_86")
     parser.add_argument("--saida", type=Path, help="pasta nova para os resultados")
     parser.add_argument("--max-lado", type=int, choices=(4096, 8192, 16384),
                         help="limite de resolução da bateria oficial")
