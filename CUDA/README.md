@@ -98,7 +98,7 @@ O parâmetro `--arch` permite informar a arquitetura da GPU, por exemplo `--arch
 No Windows, execute no terminal x64 do Visual Studio.
 
 ```console
-nvcc -O3 -std=c++17 -arch=native --fmad=false -Xcompiler=/fp:strict CUDA/mandelbrot_cuda.cu Common/mandelbrot.c -o mandelbrot_cuda.exe
+nvcc -O3 -std=c++17 -arch=native --fmad=false -Xcompiler=/fp:strict CUDA/mandelbrot_cuda.cu CUDA/strategies.cu CUDA/io.cu CUDA/utils.cu Common/mandelbrot.c -o mandelbrot_cuda.exe
 .\mandelbrot_cuda.exe serial 4096 normal 5 serial_normal.bin
 .\mandelbrot_cuda.exe gpu 4096 normal 8 8 5 serial_normal.bin --estrategia 2d cuda_normal.bin cuda_normal.ppm
 .\mandelbrot_cuda.exe serial 4096 desbalanceamento 5 serial_zoom.bin
@@ -233,6 +233,12 @@ Mandelbrot-PP/
 │   └── Código compartilhado e referência sequencial
 ├── CUDA/
 │   ├── mandelbrot_cuda.cu
+│   ├── strategies.cu
+│   ├── strategies.h
+│   ├── io.cu
+│   ├── io.h
+│   ├── utils.cu
+│   ├── utils.h
 │   ├── Modelo_Resultados_CUDA.xlsx
 │   ├── requirements.txt
 │   └── README.md

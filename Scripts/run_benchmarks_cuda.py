@@ -226,7 +226,11 @@ def executar(args, pasta, dados):
     exe = pasta / ("mandelbrot_cuda.exe" if os.name == "nt" else "mandelbrot_cuda")
     flags = ["-O3", "-std=c++17", "--fmad=false", f"-arch={args.arch}",
              f"-Xcompiler={'/fp:strict' if os.name == 'nt' else '-ffp-contract=off'}"]
-    compilar = [nvcc, *flags, "CUDA/mandelbrot_cuda.cu", "Common/mandelbrot.c", "-o", str(exe)]
+    compilar = [
+        nvcc, *flags,
+        "CUDA/mandelbrot_cuda.cu", "CUDA/strategies.cu", "CUDA/io.cu", "CUDA/utils.cu",
+        "Common/mandelbrot.c", "-o", str(exe),
+    ]
     dados["ambiente"].update(informacoes_host())
     dados["ambiente"]["nvcc / CUDA Toolkit"] = consulta([nvcc, "--version"]).replace("\n", " · ")
     dados["ambiente"]["Flags de compilação"] = " ".join(flags)
