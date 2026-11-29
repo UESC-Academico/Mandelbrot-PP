@@ -7,7 +7,8 @@
 // Verifica o código de retorno de chamadas CUDA e encerra o programa em caso de erro.
 void conferir(cudaError_t erro, const char *operacao)
 {
-    if (erro != cudaSuccess) {
+    if (erro != cudaSuccess)
+    {
         std::fprintf(stderr, "%s: %s\n", operacao, cudaGetErrorString(erro));
         std::exit(EXIT_FAILURE);
     }
@@ -26,8 +27,12 @@ int inteiro(const char *texto, int minimo, int maximo)
     char *fim = nullptr;
     errno = 0;
     const long valor = std::strtol(texto, &fim, 10);
+
     if (errno == ERANGE || fim == texto || *fim != '\0' || valor < minimo || valor > maximo)
+    {
         falhar("Argumento numerico fora do intervalo.");
+    }
+
     return static_cast<int>(valor);
 }
 

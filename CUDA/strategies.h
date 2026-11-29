@@ -12,7 +12,8 @@
 
 #include "../Common/mandelbrot.h"
 
-enum Estrategia {
+enum Estrategia
+{
     ESTRAT_2D = 0,
     ESTRAT_2D_CONST = 1,
     ESTRAT_1D = 2,
@@ -20,7 +21,8 @@ enum Estrategia {
     ESTRAT_WARP_DYN = 4,
 };
 
-struct InfoKernel {
+struct InfoKernel
+{
     cudaFuncAttributes atributos{};
     int limite_threads = 0;
     int residentes = 0;
