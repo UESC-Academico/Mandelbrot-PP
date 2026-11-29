@@ -2,12 +2,14 @@
 
 import argparse
 from datetime import datetime
+import math
 from pathlib import Path
 
 import matplotlib
 
 matplotlib.use("Agg")  # Permite exportar em máquinas sem interface gráfica.
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
 from openpyxl import load_workbook
 
 from planilha_cuda import APROVADA, ESTADOS_APROVADOS, ORDEM_ESTRATEGIAS, normalizar_status
@@ -19,8 +21,8 @@ plt.rcParams.update({
     "font.serif": ["STIXGeneral", "CMU Serif", "Times New Roman", "DejaVu Serif"],
     "mathtext.fontset": "stix",
     "axes.edgecolor": "#333333",
-    "axes.linewidth": 0.8,
-    "grid.color": "#E0E0E0",
+    "axes.linewidth": 0.85,
+    "grid.color": "#DCE2E8",
     "grid.linewidth": 0.6,
     "figure.dpi": 300,
 })
@@ -38,23 +40,24 @@ METRICAS = (
     ("simt", "Eficiência SIMT", "Eficiência SIMT (%)", ("simt",)),
     ("parcela_d2h", "Parcela da transferência PCIe", "PCIe / total (%)", ("parcela_d2h",)),
 )
-# Rótulo, cor e marcadores equivalentes para Matplotlib e PGFPlots.
+# Rótulo, cor, marcador Matplotlib, marca PGFPlots, estilo de linha e preenchimento.
 ESTILOS = {
-    "kernel": ("Kernel", "1F77B4", "o", "*"),
-    "h2d": ("H2D", "9467BD", "D", "diamond*"),
-    "d2h": ("D2H", "E87E16", "^", "triangle*"),
-    "total": ("Total", "2C862C", "s", "square*"),
-    "speedup": ("Speedup total", "1F77B4", "o", "*"),
-    "speedup_kernel": ("Speedup kernel", "2C862C", "s", "square*"),
-    "eficiencia_sm": ("Eficiência / SM", "6F4E9E", "D", "diamond*"),
-    "fbc": ("FBC (clock64)", "B83B3B", "o", "*"),
-    "simt": ("Eficiência SIMT", "1F77B4", "o", "*"),
-    "parcela_d2h": ("PCIe / total", "E87E16", "^", "triangle*"),
-    "dynamic": ("dynamic (8×8)", "B83B3B", "o", "*"),
-    "warp_dyn": ("warp_dyn (256)", "6F4E9E", "s", "square*"),
-    "padrao": ("Padrão (4096²)", "2B607D", "o", "*"),
-    "zoom": ("Zoom (MAX_ITER=5000)", "477C66", "s", "square*"),
+    "kernel": ("Kernel", "1F77B4", "o", "*", "--", "filled"),
+    "h2d": ("H2D", "9467BD", "D", "diamond*", ":", "filled"),
+    "d2h": ("D2H", "E87E16", "^", "triangle*", "-.", "filled"),
+    "total": ("Total", "2C862C", "s", "square*", "-", "hollow"),
+    "speedup": ("Speedup total", "2C862C", "s", "square*", "-", "filled"),
+    "speedup_kernel": ("Speedup kernel", "1F77B4", "o", "*", "--", "hollow"),
+    "eficiencia_sm": ("Eficiência / SM", "6F4E9E", "D", "diamond*", "-", "filled"),
+    "fbc": ("FBC (clock64)", "B83B3B", "o", "*", "-", "filled"),
+    "simt": ("Eficiência SIMT", "1F77B4", "o", "*", "-", "filled"),
+    "parcela_d2h": ("PCIe / total", "E87E16", "^", "triangle*", "-", "filled"),
+    "dynamic": ("dynamic (8×8)", "B83B3B", "D", "diamond*", "-", "filled"),
+    "warp_dyn": ("warp_dyn (256)", "6F4E9E", "v", "triangle*", "--", "hollow"),
+    "padrao": ("Padrão (4096²)", "2B607D", "o", "*", "-", "filled"),
+    "zoom": ("Zoom (MAX_ITER=5000)", "477C66", "s", "square*", "--", "filled"),
 }
+ESTILO_PGF = {"-": "solid", "--": "dashed", "-.": "dashdotted", ":": "dotted"}
 
 
 def numero(valor):
@@ -187,7 +190,6 @@ def ler_resultados(arquivo):
 
         comparacao = []
         if "Comparação" in livro.sheetnames:
-            # Calcula melhores CUDA diretamente de `casos` como fallback para fórmulas ainda não avaliadas.
             melhores_cuda = {}
             for caso_chave, grp in (("normal", "Blocos"), ("zoom", "Zoom")):
                 cand = [c for c in casos if c["grupo"] == grp]
@@ -239,7 +241,7 @@ def ler_resultados(arquivo):
                     "eficiencia": efic,
                 })
 
-        return casos, forte, comparacao, demo
+        return casos, forte, comparacao, sms, demo
     finally:
         livro.close()
 
@@ -252,47 +254,124 @@ def latex(texto):
     return "".join(especiais.get(c, c) for c in str(texto))
 
 
-def exportar_grafico(caminho, titulo, eixo_x, eixo_y, rotulos, series, rotacionar_x=False):
+def formatar_tick_log(y, _pos):
+    if y >= 1:
+        return f"{y:g}"
+    if y >= 0.01:
+        return f"{y:.2f}".rstrip("0").rstrip(".")
+    return f"{y:.4f}".rstrip("0").rstrip(".")
+
+
+def calcular_escala_y(valores_validos, eixo_y, permitir_log=False):
+    """Escolhe limites Y (e opcionalmente escala log) para evitar curvas coladas ou cortadas."""
+    if not valores_validos:
+        return (0, None), False
+    vmin, vmax = min(valores_validos), max(valores_validos)
+    positivos = [v for v in valores_validos if v > 0]
+
+    # Escala logaritmica quando os valores positivos cruzam >12x de amplitude (ex.: tempo 1..80 blocos ou 1024..16384)
+    if permitir_log and positivos and max(positivos) / min(positivos) >= 12.0:
+        return (min(positivos) * 0.65, max(positivos) * 1.5), True
+
+    if vmax == vmin:
+        margem = abs(vmax) * 0.15 if vmax != 0 else 1.0
+        return (max(0.0, vmin - margem), vmax + margem), False
+
+    amplitude = vmax - vmin
+    # FBC muito proximo de 0 (ex.: escalabilidade forte < 0.01): amplia escala em torno dos dados
+    if eixo_y == "FBC":
+        if vmax < 0.05:
+            return (-vmax * 0.08 if vmax > 0 else -0.0002, max(0.003, vmax * 1.35)), False
+        return (-0.04, min(1.08, max(vmax * 1.08, 1.05))), False
+
+    # Se todos os dados ocupam uma faixa estreita distante do zero (ex.: 93%-100%, 48%-62%, 11.6x-13.1x),
+    # foca o eixo Y na faixa util para separar claramente as linhas.
+    if vmin > 0 and (amplitude / vmax) < 0.45:
+        pad = max(amplitude * 0.28, vmax * 0.015)
+        y_inf = max(0.0, vmin - pad)
+        y_sup = vmax + pad
+        if "(%)" in eixo_y and vmax <= 100.0:
+            y_sup = min(103.0, y_sup)
+        return (y_inf, y_sup), False
+
+    if "(%)" in eixo_y and vmax <= 100.0:
+        return (0.0, min(106.0, vmax * 1.15) if vmax < 85.0 else 106.0), False
+
+    return (0.0, vmax * 1.14), False
+
+
+def exportar_grafico(caminho, titulo, eixo_x, eixo_y, rotulos, series,
+                     rotacionar_x=False, permitir_log=False, linha_ref_x=None):
     posicoes = list(range(len(rotulos)))
-    fig, ax = plt.subplots(figsize=(7.0, 4.3), layout="constrained")
+    todos_vals = [v for _, vals in series for v in vals if v is not None]
+    limite, usar_log = calcular_escala_y(todos_vals, eixo_y, permitir_log=permitir_log)
+
+    fig, ax = plt.subplots(figsize=(7.4, 4.5), layout="constrained")
     legenda = len(series) > 1
-    limite = (0, 1.05) if eixo_y == "FBC" else (0, 105) if "(%)" in eixo_y else (0, None)
     marcas = ",".join(map(str, posicoes))
     r_tex = ",".join("{" + latex(rotulo) + "}" for rotulo in rotulos)
+    eixo_y_lbl = f"{eixo_y} (escala log)" if usar_log else eixo_y
+
     tex = [
         r"% Preâmbulo: \usepackage{pgfplots} e \pgfplotsset{compat=1.18}",
         r"\begin{tikzpicture}", r"\begin{axis}[",
-        r"  width=0.95\linewidth, height=6.2cm, grid=major,",
+        r"  width=0.95\linewidth, height=6.4cm, grid=major,",
         r"  major grid style={draw=gray!22}, unbounded coords=jump,",
-        f"  title={{{latex(titulo)}}}, xlabel={{{latex(eixo_x)}}}, ylabel={{{latex(eixo_y)}}},",
-        f"  xmin=-0.25, xmax={posicoes[-1] + 0.25}, ymin=0,",
+        f"  title={{{latex(titulo)}}}, xlabel={{{latex(eixo_x)}}}, ylabel={{{latex(eixo_y_lbl)}}},",
+        f"  xmin=-0.35, xmax={posicoes[-1] + 0.35},",
         f"  xtick={{{marcas}}}, xticklabels={{{r_tex}}},",
         r"  legend style={at={(0.5,-0.22)}, anchor=north, legend columns=-1},",
     ]
+    if usar_log:
+        tex.append("  ymode=log,")
+    if limite[0] is not None:
+        tex.append(f"  ymin={limite[0]:.6g},")
+    if limite[1] is not None:
+        tex.append(f"  ymax={limite[1]:.6g},")
     if rotacionar_x:
         tex.append(r"  x tick label style={rotate=20, anchor=east},")
-    if limite[1] is not None:
-        tex.append(f"  ymax={limite[1]},")
     tex.append("]")
 
-    for chave, valores in series:
-        nome, cor, marcador, marca_tex = ESTILOS[chave]
-        ax.plot(posicoes, [float("nan") if v is None else v for v in valores],
-                color=f"#{cor}", marker=marcador, linewidth=1.5, label=nome)
+    if linha_ref_x is not None:
+        pos_ref, texto_ref = linha_ref_x
+        ax.axvline(pos_ref, color="#556677", linestyle=":", linewidth=1.2, zorder=1)
+        ax.text(pos_ref + 0.1, 0.94, texto_ref, transform=ax.get_xaxis_transform(),
+                ha="left", va="top", fontsize=8.2, color="#445566",
+                bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#CCD5DE", alpha=0.9))
+
+    for idx_s, (chave, valores) in enumerate(series):
+        nome, cor, marcador, marca_tex, ls, fill_mode = ESTILOS[chave]
+        mfc = "white" if fill_mode == "hollow" else f"#{cor}"
+        ms = 7.4 if fill_mode == "hollow" else 6.0
+        ys = [float("nan") if (v is None or (usar_log and v <= 0)) else v for v in valores]
+        ax.plot(
+            posicoes, ys, color=f"#{cor}", marker=marcador, linestyle=ls,
+            markerfacecolor=mfc, markeredgecolor=f"#{cor}", markeredgewidth=1.5,
+            linewidth=1.8, markersize=ms, label=nome, zorder=3 + idx_s,
+        )
         cor_latex = "cuda" + chave.replace("_", "")
         tex.append(rf"\definecolor{{{cor_latex}}}{{HTML}}{{{cor}}}")
-        pontos = " ".join(f"({x},{'nan' if v is None else format(v, '.12g')})"
-                          for x, v in zip(posicoes, valores))
-        tex.append(rf"\addplot[color={cor_latex}, mark={marca_tex}, line width=1pt] coordinates {{{pontos}}};")
+        pontos = " ".join(
+            f"({x},{'nan' if (v is None or (usar_log and v <= 0)) else format(v, '.12g')})"
+            for x, v in zip(posicoes, valores)
+        )
+        pgf_ls = ESTILO_PGF.get(ls, "solid")
+        mark_opt = f"mark={marca_tex}, mark options={{fill={'white' if fill_mode == 'hollow' else cor_latex}}}"
+        tex.append(rf"\addplot[color={cor_latex}, {pgf_ls}, {mark_opt}, line width=1.1pt] coordinates {{{pontos}}};")
         if legenda:
             tex.append(rf"\addlegendentry{{{latex(nome)}}}")
     tex.extend([r"\end{axis}", r"\end{tikzpicture}"])
 
-    ax.set(xlabel=eixo_x, ylabel=eixo_y, ylim=limite, xlim=(-0.25, posicoes[-1] + 0.25))
+    if usar_log:
+        ax.set_yscale("log")
+        ax.yaxis.set_major_formatter(FuncFormatter(formatar_tick_log))
+    ax.set(xlabel=eixo_x, ylabel=eixo_y_lbl, ylim=limite, xlim=(-0.35, posicoes[-1] + 0.35))
     ax.set_xticks(posicoes, rotulos, rotation=18 if rotacionar_x else 0,
                   ha="right" if rotacionar_x else "center")
     ax.set_title(titulo, fontweight="bold", pad=10)
-    ax.grid(axis="y")
+    ax.grid(True, which="major", alpha=0.85)
+    if usar_log:
+        ax.grid(True, which="minor", axis="y", alpha=0.35, linestyle=":")
     ax.set_axisbelow(True)
     if legenda:
         ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncols=min(len(series), 4))
@@ -305,31 +384,37 @@ def exportar_barras(caminho, titulo, eixo_x, eixo_y, rotulos, series, rotacionar
     posicoes = list(range(len(rotulos)))
     n_ser = len(series)
     largura = 0.72 / max(n_ser, 1)
-    fig, ax = plt.subplots(figsize=(7.2, 4.3), layout="constrained")
-    limite = (0, 1.05) if eixo_y == "FBC" else (0, 105) if "(%)" in eixo_y else (0, None)
+    todos_vals = [v for _, vals in series for v in vals if v is not None]
+    vmax = max(todos_vals) if todos_vals else 1.0
+    if eixo_y == "FBC":
+        limite = (0.0, max(0.01, vmax * 1.18) if vmax < 0.05 else 1.14)
+    elif "(%)" in eixo_y:
+        limite = (0.0, min(115.0, vmax * 1.18) if vmax < 85.0 else 115.0)
+    else:
+        limite = (0.0, vmax * 1.16)
+
+    fig, ax = plt.subplots(figsize=(7.4, 4.5), layout="constrained")
     marcas = ",".join(map(str, posicoes))
     r_tex = ",".join("{" + latex(rotulo) + "}" for rotulo in rotulos)
     tex = [
         r"% Preâmbulo: \usepackage{pgfplots} e \pgfplotsset{compat=1.18}",
         r"\begin{tikzpicture}", r"\begin{axis}[",
-        r"  ybar, bar width=10pt, width=0.95\linewidth, height=6.2cm, grid=major,",
+        r"  ybar, bar width=10pt, width=0.95\linewidth, height=6.4cm, grid=major,",
         r"  major grid style={draw=gray!22}, enlarge x limits=0.14,",
         f"  title={{{latex(titulo)}}}, xlabel={{{latex(eixo_x)}}}, ylabel={{{latex(eixo_y)}}},",
-        f"  ymin=0, xtick={{{marcas}}}, xticklabels={{{r_tex}}},",
+        f"  ymin=0, ymax={limite[1]:.6g}, xtick={{{marcas}}}, xticklabels={{{r_tex}}},",
         r"  legend style={at={(0.5,-0.22)}, anchor=north, legend columns=-1},",
     ]
     if rotacionar_x:
         tex.append(r"  x tick label style={rotate=18, anchor=east},")
-    if limite[1] is not None:
-        tex.append(f"  ymax={limite[1]},")
     tex.append("]")
 
     for idx, (chave, valores) in enumerate(series):
-        nome, cor, _m, _mt = ESTILOS[chave]
+        nome, cor, _m, _mt, _ls, _fm = ESTILOS[chave]
         desloc = (idx - (n_ser - 1) / 2.0) * largura
         xs = [p + desloc for p in posicoes]
         ys = [0.0 if v is None else v for v in valores]
-        ax.bar(xs, ys, width=largura * 0.92, color=f"#{cor}", label=nome)
+        ax.bar(xs, ys, width=largura * 0.90, color=f"#{cor}", edgecolor="#222222", linewidth=0.5, label=nome)
         cor_latex = "cuda" + chave.replace("_", "")
         tex.append(rf"\definecolor{{{cor_latex}}}{{HTML}}{{{cor}}}")
         pontos = " ".join(f"({x},{format(y, '.12g')})" for x, y in zip(posicoes, ys))
@@ -425,7 +510,7 @@ def exportar_tabela_grupo(caminho, titulo, dados, incluir_estrategia=False):
     exportar_tabela_generica(caminho, titulo, cabecalhos, linhas, alinhs)
 
 
-def gerar_relatorio(casos, forte, comparacao, demo, pasta):
+def gerar_relatorio(casos, forte, comparacao, sms, demo, pasta):
     figuras, tabelas = pasta / "Graphs", pasta / "Tables"
     figuras.mkdir(parents=True)
     tabelas.mkdir()
@@ -465,8 +550,12 @@ def gerar_relatorio(casos, forte, comparacao, demo, pasta):
             series = [(k, [c[k] for c in dados_curva]) for k in chaves if any(c[k] is not None for c in dados_curva)]
             if series:
                 sub = " (2D)" if multi_estrat else ""
-                exportar_grafico(figuras / f"fig_{prefixo}_{nome}", f"{titulo_full}{sub} · {metrica}",
-                                 eixo_x, eixo_y, rotulos, series)
+                exportar_grafico(
+                    figuras / f"fig_{prefixo}_{nome}", f"{titulo_full}{sub} · {metrica}",
+                    eixo_x, eixo_y, rotulos, series,
+                    rotacionar_x=(grupo == "Resolução"),
+                    permitir_log=(nome == "tempo"),
+                )
 
         if multi_estrat:
             melhores = []
@@ -511,6 +600,7 @@ def gerar_relatorio(casos, forte, comparacao, demo, pasta):
         estrat_f = [s for s in ("dynamic", "warp_dyn") if s in por_strat] or sorted(por_strat)
         grids = sorted({nb for d in por_strat.values() for nb in d})
         rot_g = [str(g) for g in grids]
+        ref_sm = (grids.index(sms), f"{sms} SMs") if (sms and sms in grids) else None
         for nome, metrica, eixo_y, campo in (
             ("tempo", "Tempo total", "Mediana (ms)", "total"),
             ("speedup", "Speedup total", "Speedup (×)", "speedup"),
@@ -527,6 +617,8 @@ def gerar_relatorio(casos, forte, comparacao, demo, pasta):
                     figuras / f"fig_forte_{nome}",
                     f"Escalabilidade Forte{sufixo_demo} · {metrica}",
                     "Blocos persistentes no grid", eixo_y, rot_g, series,
+                    permitir_log=(nome == "tempo"),
+                    linha_ref_x=ref_sm,
                 )
         linhas_f = [
             [c["estrategia"], c["bloco"], str(c["grid_blocks"]), str(c["active_sms"]),
@@ -583,14 +675,14 @@ def main():
     parser.add_argument("--saida", type=Path, help="pasta nova para Graphs e Tables")
     args = parser.parse_args()
     try:
-        casos, forte, comparacao, demo = ler_resultados(args.planilha)
+        casos, forte, comparacao, sms, demo = ler_resultados(args.planilha)
         if not any(c["grupo"] in ("Blocos", "Zoom", "Resolução") for c in casos) and not forte:
             raise ValueError("A planilha não tem configurações CUDA aprovadas para exportar.")
         pasta = args.saida or args.planilha.resolve().parent / "Relatorio_CUDA"
         if pasta.exists():
             data = datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
             pasta = pasta.with_name(f"{pasta.name}_{data}")
-        gerar_relatorio(casos, forte, comparacao, demo, pasta)
+        gerar_relatorio(casos, forte, comparacao, sms, demo, pasta)
     except (KeyError, OSError, TypeError, ValueError) as exc:
         parser.exit(1, f"Erro ao gerar o relatório CUDA: {exc}\n")
     print(f"Gráficos (PNG/PGFPlots) e tabelas (PNG/LaTeX): {pasta}")
